@@ -1,0 +1,119 @@
+services:
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    container_name: search2-opensearch
+    environment:
+      - discovery.type=single-node
+      - plugins.security.disabled=true
+      - bootstrap.memory_lock=true
+      # 512m was fine for a few 10k docs but is far too small once the index
+      # grows into the millions (segment merges, kNN/HNSW graphs, facet
+      # aggregations). Heap should be ~50% of the host's available RAM;
+      # override OPENSEARCH_HEAP_SIZE in .env to match your machine.
+      - "OPENSEARCH_JAVA_OPTS=-Xms${OPENSEARCH_HEAP_SIZE:-4g} -Xmx${OPENSEARCH_HEAP_SIZE:-4g}"
+      # Required by the security-plugin installer even though the plugin is
+      # disabled above; this is a local dev stack with no auth in front of it.
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_INITIAL_ADMIN_PASSWORD:-Str0ng!ParlamentSearch2026}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "9200:9200"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+
+  # One-shot: on a single-node cluster, OpenSearch's built-in Query Insights
+  # plugin auto-creates a daily "top_queries-*" index with 1 replica — which
+  # can never be assigned (no second node), so the cluster sits at "yellow"
+  # forever. This disables the feature and fixes any index it already made.
+  opensearch-init:
+    image: curlimages/curl:8.10.1
+    container_name: search2-opensearch-init
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        curl -s -X PUT http://opensearch:9200/_cluster/settings \
+          -H 'content-type: application/json' \
+          -d '{"persistent": {
+                "search.insights.top_queries.latency.enabled": false,
+                "search.insights.top_queries.cpu.enabled": false,
+                "search.insights.top_queries.memory.enabled": false
+              }}' || true
+        curl -s -X PUT "http://opensearch:9200/top_queries-*/_settings" \
+          -H 'content-type: application/json' \
+          -d '{"index": {"number_of_replicas": 0}}' || true
+    restart: "no"
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: search2-ollama
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+
+  # One-shot: pulls the RAG model into the shared ollama-data volume, then
+  # exits. `docker compose up` waits for ollama to be healthy first; the
+  # first run downloads the model (a few GB) so it can take a few minutes.
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: search2-ollama-init
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["ollama", "pull", "${RAG_MODEL:-qwen2.5:3b-instruct}"]
+    restart: "no"
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+    container_name: search2-backend
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    environment:
+      - OPENSEARCH_HOST=opensearch
+      - OPENSEARCH_PORT=9200
+      - OPENSEARCH_INDEX=${OPENSEARCH_INDEX:-gegenstaende}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - EMBEDDING_DIM=${EMBEDDING_DIM:-384}
+      - PARLIAMENT_BASE_URL=${PARLIAMENT_BASE_URL:-https://www.parlament.gv.at}
+      - INDEX_GP_CODES=${INDEX_GP_CODES:-XXVIII}
+      - INDEX_NRBR=${INDEX_NRBR:-NR}
+      - INDEX_CONCURRENCY=${INDEX_CONCURRENCY:-5}
+      - INDEX_DELAY_MS=${INDEX_DELAY_MS:-200}
+      - INDEX_LIMIT=${INDEX_LIMIT:-0}
+      - OLLAMA_HOST=ollama
+      - OLLAMA_PORT=11434
+      - RAG_MODEL=${RAG_MODEL:-qwen2.5:3b-instruct}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/logs:/app/logs
+
+volumes:
+  opensearch-data:
+  ollama-data:
